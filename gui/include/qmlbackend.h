@@ -172,6 +172,7 @@ public:
 
     void profileChanged();
     bool prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer);
+    AVFrame *allocPooledTransferFrame(const AVFrame *hw_frame);
     void prepareStartupPresentation(bool present_warmup);
     void applyStartupWindowSizing();
 
@@ -315,6 +316,9 @@ private:
     QMutex hw_transfer_state_mutex;
     QSet<int> logged_hw_transfer_formats;
     QSet<int> logged_hw_transfer_failures;
+    AVBufferPool *hw_transfer_pool = nullptr;
+    int hw_transfer_pool_size = 0;
+    bool hw_transfer_pool_failed = false;
     QAtomicInteger<int> pending_recovered_frame = 0;
     Controller *controller_mapping_controller = {};
     QMap<QString, QStringList> controller_guids_to_update = {};

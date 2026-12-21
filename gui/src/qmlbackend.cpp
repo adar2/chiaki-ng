@@ -36,9 +36,14 @@
 extern "C" {
 #include <chiaki/time.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 }
+
+#define HW_TRANSFER_ALIGN 64
+#define HW_TRANSFER_PADDING 64
 
 static bool detailedVerboseTelemetryEnabled()
 {
@@ -476,32 +481,86 @@ bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_
         }
     }
 
-    AVFrame *sw_frame = av_frame_alloc();
-    if (!sw_frame)
-        return false;
-
-    if (av_hwframe_transfer_data(sw_frame, frame.frame, 0) < 0) {
-        bool should_log_failure = false;
-        {
-            QMutexLocker locker(&hw_transfer_state_mutex);
-            if (!logged_hw_transfer_failures.contains(format)) {
-                logged_hw_transfer_failures.insert(format);
-                should_log_failure = true;
-            }
-        }
-        if (should_log_failure) {
-            const char *format_name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(format));
-            qCWarning(chiakiGui) << "Failed to transfer hardware frame for presentation:"
-                                 << (format_name ? format_name : "unknown");
-        }
+    AVFrame *sw_frame = hw_transfer_pool_failed ? nullptr : allocPooledTransferFrame(frame.frame);
+    if (sw_frame && av_hwframe_transfer_data(sw_frame, frame.frame, 0) < 0) {
+        // let FFmpeg allocate the frames as before
+        qCWarning(chiakiGui) << "Transfer into a pooled frame failed, using unpooled frames";
+        hw_transfer_pool_failed = true;
         av_frame_free(&sw_frame);
-        return false;
+    }
+    if (!sw_frame) {
+        sw_frame = av_frame_alloc();
+        if (!sw_frame)
+            return false;
+        if (av_hwframe_transfer_data(sw_frame, frame.frame, 0) < 0) {
+            bool should_log_failure = false;
+            {
+                QMutexLocker locker(&hw_transfer_state_mutex);
+                if (!logged_hw_transfer_failures.contains(format)) {
+                    logged_hw_transfer_failures.insert(format);
+                    should_log_failure = true;
+                }
+            }
+            if (should_log_failure) {
+                const char *format_name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(format));
+                qCWarning(chiakiGui) << "Failed to transfer hardware frame for presentation:"
+                                     << (format_name ? format_name : "unknown");
+            }
+            av_frame_free(&sw_frame);
+            return false;
+        }
     }
 
+    // the pooled frame has the size of the hw frames context, which can be padded
+    sw_frame->width = frame.frame->width;
+    sw_frame->height = frame.frame->height;
     av_frame_copy_props(sw_frame, frame.frame);
     av_frame_free(&frame.frame);
     frame.frame = sw_frame;
     return frame_has_planes(frame.frame);
+}
+
+// av_hwframe_transfer_data() allocates new buffers for each frame. Buffers of frame size come
+// directly from the OS as new zeroed pages, so take them from a pool instead.
+// Called only on the frame thread.
+AVFrame *QmlBackend::allocPooledTransferFrame(const AVFrame *hw_frame)
+{
+    const AVHWFramesContext *frames_ctx = reinterpret_cast<const AVHWFramesContext *>(hw_frame->hw_frames_ctx->data);
+    enum AVPixelFormat *formats = nullptr;
+    if (av_hwframe_transfer_get_formats(hw_frame->hw_frames_ctx, AV_HWFRAME_TRANSFER_DIRECTION_FROM, &formats, 0) < 0)
+        return nullptr;
+    // the same format that av_hwframe_transfer_data() selects when the frame has no format
+    const AVPixelFormat format = formats[0];
+    av_freep(&formats);
+    if (format == AV_PIX_FMT_NONE)
+        return nullptr;
+
+    const int size = av_image_get_buffer_size(format, frames_ctx->width, frames_ctx->height, HW_TRANSFER_ALIGN);
+    if (size <= 0)
+        return nullptr;
+    if (!hw_transfer_pool || hw_transfer_pool_size != size) {
+        // buffers that are still in use keep the old pool until they are freed
+        av_buffer_pool_uninit(&hw_transfer_pool);
+        hw_transfer_pool = av_buffer_pool_init(size + HW_TRANSFER_PADDING, nullptr);
+        if (!hw_transfer_pool)
+            return nullptr;
+        hw_transfer_pool_size = size;
+    }
+
+    AVFrame *sw_frame = av_frame_alloc();
+    if (!sw_frame)
+        return nullptr;
+    sw_frame->buf[0] = av_buffer_pool_get(hw_transfer_pool);
+    if (!sw_frame->buf[0]
+        || av_image_fill_arrays(sw_frame->data, sw_frame->linesize, sw_frame->buf[0]->data,
+                                format, frames_ctx->width, frames_ctx->height, HW_TRANSFER_ALIGN) < 0) {
+        av_frame_free(&sw_frame);
+        return nullptr;
+    }
+    sw_frame->format = format;
+    sw_frame->width = frames_ctx->width;
+    sw_frame->height = frames_ctx->height;
+    return sw_frame;
 }
 
 QmlBackend::~QmlBackend()
@@ -514,6 +573,7 @@ QmlBackend::~QmlBackend()
     frame_thread->quit();
     frame_thread->wait();
     frame_thread->parent()->deleteLater();
+    av_buffer_pool_uninit(&hw_transfer_pool);
     psn_connection_thread.quit();
     psn_connection_thread.wait();
 }
