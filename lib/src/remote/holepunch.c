@@ -1054,6 +1054,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
             if (!online_id_json)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: could not extra PSN online id string.");
+                chiaki_mutex_unlock(&session->state_mutex);
                 err = CHIAKI_ERR_UNKNOWN;
                 return err;
             }
@@ -1061,6 +1062,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
             if(!session->online_id)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: could not allocate space for PSN online id string.");
+                chiaki_mutex_unlock(&session->state_mutex);
                 err = CHIAKI_ERR_MEMORY;
                 return err;
             }
@@ -1074,6 +1076,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         else
         {
             CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Got unexpected notification of type %d", notif->type);
+            chiaki_mutex_unlock(&session->state_mutex);
             err = CHIAKI_ERR_UNKNOWN;
             return err;
         }
@@ -1082,6 +1085,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         {
             session->main_should_stop = false;
             chiaki_mutex_unlock(&session->stop_mutex);
+            chiaki_mutex_unlock(&session->state_mutex);
             CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: canceled");
             err = CHIAKI_ERR_CANCELED;
             return err;
@@ -1094,6 +1098,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         chiaki_mutex_unlock(&session->state_mutex);
         clear_notification(session, notif);
     }
+    // a break leaves the loop with state_mutex still locked
+    if (!finished)
+        chiaki_mutex_unlock(&session->state_mutex);
     return err;
 }
 
@@ -1202,7 +1209,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
             }
 
             uint8_t duid_bytes[32];
-            ChiakiErrorCode err = hex_to_bytes(member_duid, duid_bytes, sizeof(duid_bytes));
+            err = hex_to_bytes(member_duid, duid_bytes, sizeof(duid_bytes));
             if(err != CHIAKI_ERR_SUCCESS)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Could not convert member duid to bytes");
@@ -1259,6 +1266,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
         {
             session->main_should_stop = false;
             chiaki_mutex_unlock(&session->stop_mutex);
+            chiaki_mutex_unlock(&session->state_mutex);
             CHIAKI_LOGI(session->log, "chiaki_holepunch_session_start: canceled");
             err = CHIAKI_ERR_CANCELED;
             return err;
@@ -1270,7 +1278,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
         log_session_state(session);
         chiaki_mutex_unlock(&session->state_mutex);
     }
-    chiaki_mutex_unlock(&session->state_mutex);
+    // a break leaves the loop with state_mutex still locked
+    if (!finished)
+        chiaki_mutex_unlock(&session->state_mutex);
     return err;
 }
 
