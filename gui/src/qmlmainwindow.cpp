@@ -4701,6 +4701,12 @@ AVBufferRef *QmlMainWindow::vulkanHwDeviceCtx()
     if (render_backend != RenderBackend::Vulkan)
         return nullptr;
 
+    // Set when a device loss during Vulkan video decoding relaunched us, see handleVulkanDeviceLost()
+    if (qEnvironmentVariableIsSet("CHIAKI_DISABLE_VULKAN_DECODE")) {
+        qCInfo(chiakiGui) << "Vulkan video decoding is disabled for this launch after a Vulkan device loss";
+        return nullptr;
+    }
+
     if (vulkan_hw_dev_ctx || vk_decode_queue_index < 0)
         return vulkan_hw_dev_ctx;
 
@@ -6402,13 +6408,23 @@ void QmlMainWindow::confirmVulkanStartup()
 
 void QmlMainWindow::handleVulkanDeviceLost(const QString &reason)
 {
+    // Vulkan video decoding is less reliable in some drivers than Vulkan rendering, so first keep the
+    // Vulkan renderer and change only the decoder. If the device is lost again, use OpenGL.
+    if (vulkan_hw_dev_ctx) {
+        handleVulkanRendererFallback(
+            tr("Vulkan device lost"),
+            tr("Vulkan video decoding stopped responding. Chiaki-ng will relaunch with the Vulkan renderer and a different video decoder for this run only.\n\nReason: %1").arg(reason),
+            tr("Vulkan device was lost during Vulkan video decoding. A different video decoder is being used for this launch only. Reason: %1").arg(reason),
+            true);
+        return;
+    }
     handleVulkanRendererFallback(
         tr("Vulkan device lost"),
         tr("The Vulkan renderer stopped responding. Chiaki-ng will relaunch with OpenGL for this run only.\n\nReason: %1").arg(reason),
         tr("Vulkan device was lost. OpenGL is being used for this launch only. Reason: %1").arg(reason));
 }
 
-void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QString &message, const QString &fallback_reason)
+void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QString &message, const QString &fallback_reason, bool keep_vulkan_renderer)
 {
     if (render_backend != RenderBackend::Vulkan)
         return;
@@ -6426,7 +6442,7 @@ void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QSt
     if (buffered_pace_thread)
         buffered_pace_thread->disarm();
 
-    QMetaObject::invokeMethod(this, [this, title, message, fallback_reason]() {
+    QMetaObject::invokeMethod(this, [this, title, message, fallback_reason, keep_vulkan_renderer]() {
         if (backend) {
             QMetaObject::invokeMethod(backend,
                                       "sessionError",
@@ -6440,11 +6456,15 @@ void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QSt
         process.setProgram(QCoreApplication::applicationFilePath());
         process.setArguments(QCoreApplication::arguments().mid(1));
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert(QStringLiteral("CHIAKI_FORCE_VULKAN_FALLBACK"), QStringLiteral("1"));
-        env.insert(QStringLiteral("CHIAKI_FORCE_VULKAN_FALLBACK_REASON"), fallback_reason);
+        if (keep_vulkan_renderer) {
+            env.insert(QStringLiteral("CHIAKI_DISABLE_VULKAN_DECODE"), QStringLiteral("1"));
+        } else {
+            env.insert(QStringLiteral("CHIAKI_FORCE_VULKAN_FALLBACK"), QStringLiteral("1"));
+            env.insert(QStringLiteral("CHIAKI_FORCE_VULKAN_FALLBACK_REASON"), fallback_reason);
+        }
         process.setProcessEnvironment(env);
         if (!process.startDetached())
-            qCCritical(chiakiGui) << "Failed to relaunch with OpenGL after Vulkan renderer failure";
+            qCCritical(chiakiGui) << "Failed to relaunch after Vulkan renderer failure";
 
         QTimer::singleShot(0, QGuiApplication::instance(), &QGuiApplication::quit);
     }, Qt::QueuedConnection);

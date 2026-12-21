@@ -237,7 +237,7 @@ private:
     // Clears the Vulkan startup marker once Vulkan has presented a frame; callable from any thread
     void confirmVulkanStartup();
     void handleVulkanDeviceLost(const QString &reason);
-    void handleVulkanRendererFallback(const QString &title, const QString &message, const QString &fallback_reason);
+    void handleVulkanRendererFallback(const QString &title, const QString &message, const QString &fallback_reason, bool keep_vulkan_renderer = false);
     void applyPendingFrame();
     void queuePendingFrameRelease();
     bool applyPendingFrameIfQueueHasCapacity();
